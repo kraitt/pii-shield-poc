@@ -1,0 +1,15 @@
+dependencies:
+- name: k8s-monitoring
+  repository: https://grafana.github.io/helm-charts
+  version: 4.2.0
+- name: prometheus
+  repository: https://prometheus-community.github.io/helm-charts
+  version: 29.14.0
+- name: grafana
+  repository: https://grafana.github.io/helm-charts
+  version: 10.5.15
+- name: loki
+  repository: https://grafana.github.io/helm-charts
+  version: 7.0.0
+digest: sha256:18edd2f6d572e45370a5614fbb6c293123f1ede226c1e10077f65a07a3204801
+generated: "2026-07-05T10:45:32.499746+01:00"

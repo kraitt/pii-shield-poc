@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+    <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
+
+    <!-- With the pii-shield profile active, application logs go only to the
+         file on the shared volume tailed by the pii-shield sidecar. Nothing
+         is written to stdout, so unsanitized logs never reach the log
+         collector. LOG_FILE comes from logging.file.name (LOGGING_FILE_NAME
+         env var, set by the Helm chart). -->
+    <springProfile name="pii-shield">
+        <include resource="org/springframework/boot/logging/logback/file-appender.xml"/>
+        <root level="INFO">
+            <appender-ref ref="FILE"/>
+        </root>
+    </springProfile>
+
+    <springProfile name="!pii-shield">
+        <include resource="org/springframework/boot/logging/logback/console-appender.xml"/>
+        <root level="INFO">
+            <appender-ref ref="CONSOLE"/>
+        </root>
+    </springProfile>
+</configuration>

@@ -1,0 +1,20 @@
+apiVersion: v2
+name: pii-shield-service
+description: A Helm chart for the PII Shield service
+type: application
+version: 0.3.0
+appVersion: "latest"
+
+dependencies:
+  - name: k8s-monitoring
+    version: 4.2.0
+    repository: https://grafana.github.io/helm-charts
+  - name: prometheus
+    version: 29.14.0
+    repository: https://prometheus-community.github.io/helm-charts
+  - name: grafana
+    version: 10.5.15
+    repository: https://grafana.github.io/helm-charts
+  - name: loki
+    version: 7.0.0
+    repository: https://grafana.github.io/helm-charts

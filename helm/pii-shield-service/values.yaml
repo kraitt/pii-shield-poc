@@ -1,0 +1,164 @@
+replicaCount: 1
+
+image:
+  repository: pii-shield-service
+  tag: latest
+  pullPolicy: IfNotPresent
+
+containerPort: 9001
+
+service:
+  type: NodePort
+  port: 9001
+  nodePort: 30082
+
+# PII Shield log-sanitization sidecar (https://pii-shield.com/).
+# When enabled, the app writes application logs to a file on a shared
+# emptyDir volume instead of stdout (Spring profile "pii-shield" +
+# LOGGING_FILE_NAME are injected). The sidecar tails that file, redacts
+# PII/secrets, and emits sanitized lines on its own stdout, where the Grafana
+# Alloy log collector picks them up and forwards them to Loki. Tomcat access
+# logs remain on the app container's stdout. Set enabled=false to restore
+# plain stdout logging with no sidecar.
+piiShield:
+  enabled: false
+  image:
+    repository: thelisdeep/pii-shield
+    tag: latest
+    pullPolicy: IfNotPresent
+  # File on the shared volume that the app writes and the sidecar tails.
+  watchFile: /var/log/app/output.log
+  # open = pass lines through unredacted if processing fails; closed = drop them.
+  failPolicy: open
+  # Optional fixed salt so [HIDDEN:xxxxx] hashes stay stable across restarts.
+  salt: ""
+  # JSON array of {pattern, name} regexes that are always redacted regardless
+  # of entropy. Entropy analysis alone misses low-entropy PII such as card
+  # numbers, so the domain patterns logged by this service are listed here.
+  customRegexList: '[{"pattern":"\\b\\d{13,19}\\b","name":"CARD"},{"pattern":"\\b\\d{2}-\\d{2}-\\d{2}\\b","name":"SORTCODE"},{"pattern":"\\b\\d{8}\\b","name":"ACCOUNT"}]'
+  resources:
+    requests:
+      cpu: 50m
+      memory: 30Mi
+    limits:
+      cpu: 100m
+      memory: 64Mi
+
+probes:
+  liveness:
+    path: /actuator/health/liveness
+    initialDelaySeconds: 10
+    periodSeconds: 5
+  readiness:
+    path: /actuator/health/readiness
+    initialDelaySeconds: 5
+    periodSeconds: 15
+
+# Monitoring subcharts. Destination and datasource URLs assume the release
+# is installed as "pii-shield-service" in the "default" namespace (see
+# deploy-service.sh).
+k8s-monitoring:
+  cluster:
+    name: minikube
+  destinations:
+    localPrometheus:
+      type: prometheus
+      url: http://pii-shield-service-prometheus-server.default.svc.cluster.local/api/v1/write
+    localLoki:
+      type: loki
+      url: http://pii-shield-service-loki.default.svc.cluster.local:3100/loki/api/v1/push
+  clusterMetrics:
+    enabled: true
+    collector: alloy-metrics
+    destinations: [localPrometheus]
+  annotationAutodiscovery:
+    enabled: true
+    collector: alloy-metrics
+    destinations: [localPrometheus]
+  podLogsViaLoki:
+    enabled: true
+    collector: alloy-logs
+    destinations: [localLoki]
+  telemetryServices:
+    kube-state-metrics:
+      deploy: true
+    node-exporter:
+      deploy: true
+  collectors:
+    alloy-metrics:
+      presets: [clustered, statefulset]
+    alloy-logs:
+      presets: [filesystem-log-reader, daemonset]
+
+prometheus:
+  server:
+    extraFlags:
+      - web.enable-remote-write-receiver
+  alertmanager:
+    enabled: false
+  prometheus-pushgateway:
+    enabled: false
+  kube-state-metrics:
+    enabled: false
+  prometheus-node-exporter:
+    enabled: false
+
+grafana:
+  adminPassword: admin
+  service:
+    type: NodePort
+    nodePort: 30300
+  datasources:
+    datasources.yaml:
+      apiVersion: 1
+      datasources:
+        - name: Prometheus
+          type: prometheus
+          url: http://pii-shield-service-prometheus-server.default.svc.cluster.local
+          isDefault: true
+        - name: Loki
+          type: loki
+          url: http://pii-shield-service-loki.default.svc.cluster.local:3100
+
+loki:
+  deploymentMode: SingleBinary
+  loki:
+    auth_enabled: false
+    commonConfig:
+      replication_factor: 1
+      # Single-replica SingleBinary: use an in-memory ring instead of
+      # memberlist gossip, which otherwise fails DNS resolution at startup
+      # (the -memberlist headless service has no records until the pod is
+      # ready).
+      ring:
+        kvstore:
+          store: inmemory
+    storage:
+      type: filesystem
+    schemaConfig:
+      configs:
+        - from: "2024-04-01"
+          store: tsdb
+          object_store: filesystem
+          schema: v13
+          index:
+            prefix: loki_index_
+            period: 24h
+  singleBinary:
+    replicas: 1
+  read:
+    replicas: 0
+  write:
+    replicas: 0
+  backend:
+    replicas: 0
+  gateway:
+    enabled: false
+  chunksCache:
+    enabled: false
+  resultsCache:
+    enabled: false
+  lokiCanary:
+    enabled: false
+  test:
+    enabled: false

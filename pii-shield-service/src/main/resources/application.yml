@@ -1,0 +1,41 @@
+spring:
+  application:
+    name: pii-service
+
+server:
+  port: 9001
+  tomcat:
+    connection-timeout: 2s
+    keep-alive-timeout: 15s
+    threads:
+      max: 50
+      min-spare: 5
+    # Access log to stdout so every request (including k8s probes) produces a
+    # log line. This keeps the service visible in Loki/Grafana service
+    # dropdowns, which only list services with log volume in the selected
+    # time range.
+    accesslog:
+      enabled: true
+      directory: /dev
+      prefix: stdout
+      suffix: ""
+      file-date-format: ""
+      buffered: false
+      rotate: false
+      pattern: "%h %t \"%r\" %s %b %Dus"
+
+logging:
+  pattern:
+    level: "%5p [${spring.application.name},%X{trace_id},%X{span_id}]"
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+  endpoint:
+    health:
+      show-details: always
+      show-components: always
+      probes:
+        enabled: true
