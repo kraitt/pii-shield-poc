@@ -12,38 +12,6 @@ service:
   port: 9001
   nodePort: 30082
 
-# PII Shield log-sanitization sidecar (https://pii-shield.com/).
-# When enabled, the app writes application logs to a file on a shared
-# emptyDir volume instead of stdout (Spring profile "pii-shield" +
-# LOGGING_FILE_NAME are injected). The sidecar tails that file, redacts
-# PII/secrets, and emits sanitized lines on its own stdout, where the Grafana
-# Alloy log collector picks them up and forwards them to Loki. Tomcat access
-# logs remain on the app container's stdout. Set enabled=false to restore
-# plain stdout logging with no sidecar.
-piiShield:
-  enabled: false
-  image:
-    repository: thelisdeep/pii-shield
-    tag: latest
-    pullPolicy: IfNotPresent
-  # File on the shared volume that the app writes and the sidecar tails.
-  watchFile: /var/log/app/output.log
-  # open = pass lines through unredacted if processing fails; closed = drop them.
-  failPolicy: open
-  # Optional fixed salt so [HIDDEN:xxxxx] hashes stay stable across restarts.
-  salt: ""
-  # JSON array of {pattern, name} regexes that are always redacted regardless
-  # of entropy. Entropy analysis alone misses low-entropy PII such as card
-  # numbers, so the domain patterns logged by this service are listed here.
-  customRegexList: '[{"pattern":"\\b\\d{13,19}\\b","name":"CARD"},{"pattern":"\\b\\d{2}-\\d{2}-\\d{2}\\b","name":"SORTCODE"},{"pattern":"\\b\\d{8}\\b","name":"ACCOUNT"}]'
-  resources:
-    requests:
-      cpu: 50m
-      memory: 30Mi
-    limits:
-      cpu: 100m
-      memory: 64Mi
-
 probes:
   liveness:
     path: /actuator/health/liveness
@@ -75,10 +43,47 @@ k8s-monitoring:
     enabled: true
     collector: alloy-metrics
     destinations: [localPrometheus]
+  # Centralized collector sanitization (see the "Alternative: Centralized
+  # Collector Sanitization" section of https://pii-shield.com/guide-loki).
+  # Instead of a per-pod PII Shield sidecar, PII is masked inside the Grafana
+  # Alloy log collector before logs are pushed to Loki:
+  #   - extraLogProcessingStages: loki.process stage.replace stages that
+  #     deterministically mask the domain PII this service logs (card
+  #     numbers, sort codes, account numbers) with salted hashes, so LogQL
+  #     can still trace one masked value across services
+  #     (e.g. |= "[HIDDEN:CARD:<hash>]").
+  #   - secretFilter: Alloy's loki.secretfilter, which redacts generic
+  #     secrets/API keys using gitleaks rules (requires the experimental
+  #     stability level on the alloy-logs collector, set below).
+  # These stages apply to every pod's logs on the node, not just this
+  # service. Note that unlike the sidecar approach, raw logs still leave the
+  # application pod (the kubelet writes them to the node filesystem) before
+  # they are masked.
   podLogsViaLoki:
     enabled: true
     collector: alloy-logs
     destinations: [localLoki]
+    secretFilter:
+      enabled: true
+      redactWith: "[HIDDEN:$SECRET_NAME:$SECRET_HASH]"
+    # The Hash template function produces a stable salted SHA3-256 of the
+    # matched value. Change the salt for real deployments; anyone who knows
+    # it can brute-force low-entropy values such as card numbers. The
+    # {{ "{{" }} / {{ "}}" }} incantations survive Helm's tpl rendering and
+    # reach Alloy as plain {{ ... }} template actions.
+    extraLogProcessingStages: |-
+      stage.replace {
+        expression = `\b(\d{13,19})\b`
+        replace    = `[HIDDEN:CARD:{{ "{{" }} .Value | Hash "pii-shield-poc-salt" {{ "}}" }}]`
+      }
+      stage.replace {
+        expression = `\b(\d{2}-\d{2}-\d{2})\b`
+        replace    = `[HIDDEN:SORTCODE:{{ "{{" }} .Value | Hash "pii-shield-poc-salt" {{ "}}" }}]`
+      }
+      stage.replace {
+        expression = `\b(\d{8})\b`
+        replace    = `[HIDDEN:ACCOUNT:{{ "{{" }} .Value | Hash "pii-shield-poc-salt" {{ "}}" }}]`
+      }
   telemetryServices:
     kube-state-metrics:
       deploy: true
@@ -89,6 +94,10 @@ k8s-monitoring:
       presets: [clustered, statefulset]
     alloy-logs:
       presets: [filesystem-log-reader, daemonset]
+      # loki.secretfilter is an experimental Alloy component (required by
+      # podLogsViaLoki.secretFilter above).
+      alloy:
+        stabilityLevel: experimental
 
 prometheus:
   server:

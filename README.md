@@ -4,8 +4,11 @@ A proof of concept demonstrating log sanitization for services that handle
 personally identifiable information (PII). A Spring Boot REST service manages
 PII records (card numbers, account numbers, sort codes, policy numbers) and an
 observability stack built on Grafana Alloy, Loki, Prometheus, and Grafana
-collects its logs and metrics. An optional [PII Shield](https://pii-shield.com/)
-sidecar redacts sensitive values from the logs before they ever leave the pod.
+collects its logs and metrics. Sensitive values are redacted centrally inside
+the Grafana Alloy log collector before the logs reach Loki, following the
+"Centralized Collector Sanitization" pattern from the
+[PII Shield Loki guide](https://pii-shield.com/guide-loki) — no per-pod
+sanitization sidecar is needed.
 
 ## Quickstart
 
@@ -21,8 +24,8 @@ cd pii-shield-service && mvn package && cd ..
 ./load-image.sh
 
 # 3. Deploy the service plus the full observability stack
-./deploy-service.sh                # without the PII Shield sidecar
-./deploy-service.sh --pii-shield   # with the PII Shield sidecar
+#    (log sanitization in the Alloy collector is always on)
+./deploy-service.sh
 
 # 4. Generate some traffic (use host/port from the service URL printed above)
 ./create-pii.sh --host <minikube-ip> --port <node-port>
@@ -50,22 +53,23 @@ To tear everything down: `./delete-service.sh` (removes the Helm release) and
                           Kubernetes (minikube)
   +---------------------------------------------------------------+
   |  pii-shield-service pod                                       |
-  |  +------------------------+   +---------------------------+   |
-  |  | pii-shield-service     |   | pii-shield sidecar        |   |
-  |  | (Spring Boot, :9001)   |   | (optional)                |   |
-  |  |                        |   |                           |   |
-  |  | app logs --> shared    |-->| tails file, redacts PII,  |   |
-  |  | file (sidecar mode)    |   | prints to its stdout      |   |
-  |  | or stdout (default)    |   |                           |   |
-  |  | access logs -> stdout  |   |                           |   |
-  |  +------------------------+   +---------------------------+   |
-  |         | stdout                        | stdout              |
-  |         v                               v                     |
+  |  +------------------------+                                   |
+  |  | pii-shield-service     |                                   |
+  |  | (Spring Boot, :9001)   |                                   |
+  |  |                        |                                   |
+  |  | app logs ----> stdout  |                                   |
+  |  | access logs -> stdout  |                                   |
+  |  +------------------------+                                   |
+  |         | stdout                                              |
+  |         v                                                     |
   |   /var/log/pods/... (written by the kubelet)                  |
   |         |                                                     |
   |         v                                                     |
   |  Grafana Alloy (DaemonSet, deployed by k8s-monitoring chart)  |
-  |         |  push (Loki protocol)                               |
+  |    loki.process: masks card/sort code/account numbers with    |
+  |                  salted hashes ([HIDDEN:CARD:<hash>])         |
+  |    loki.secretfilter: redacts secrets/API keys (gitleaks)     |
+  |         |  push (Loki protocol, sanitized lines only)         |
   |         v                                                     |
   |       Loki  <-- queried by -- Grafana (:30300, admin/admin)   |
   |                                                               |
@@ -81,8 +85,10 @@ Key points:
   the service continuously visible in Grafana's service dropdowns).
 - Grafana Alloy runs as a DaemonSet (managed by Grafana's `k8s-monitoring`
   Helm chart via the Alloy operator). It tails pod log files from the node
-  filesystem and pushes them to Loki using the Loki push protocol. No
-  OpenTelemetry components are involved in the log path.
+  filesystem, sanitizes PII and secrets in its processing pipeline (see
+  "Centralized collector sanitization" below), and pushes the sanitized
+  lines to Loki using the Loki push protocol. No OpenTelemetry components
+  are involved in the log path.
 - Loki runs as a single-binary, single-replica deployment with filesystem
   storage and an in-memory ring (memberlist gossip is disabled because it is
   unnecessary with one replica and produces DNS warnings at startup).
@@ -122,7 +128,7 @@ Run locally without Kubernetes:
 ## Deploying
 
 ```bash
-./deploy-service.sh [--pii-shield]
+./deploy-service.sh
 ```
 
 This builds the chart dependencies and runs `helm upgrade --install`. The
@@ -136,11 +142,9 @@ release deploys:
 - Prometheus (with remote-write receiver enabled)
 - Grafana (NodePort 30300, admin/admin, datasources pre-provisioned)
 
-Flags:
-
-- `--pii-shield` passes `--set piiShield.enabled=true` to Helm, enabling the
-  log sanitization sidecar (see below). Without the flag the chart default
-  from `values.yaml` applies (disabled).
+Log sanitization runs inside the `alloy-logs` collector and is always on; it
+is configured under `k8s-monitoring.podLogsViaLoki` in `values.yaml` (see
+"Centralized collector sanitization" below).
 
 Remove the release with `./delete-service.sh`.
 
@@ -182,7 +186,8 @@ Actuator endpoints: `/actuator/health` (with liveness/readiness probes) and
    container stdout to `/var/log/pods/<namespace>_<pod>_<uid>/<container>/`.
 2. The `alloy-logs` DaemonSet mounts `/var/log` from the node, discovers pods
    via the Kubernetes API, tails their log files (`loki.source.file`),
-   processes them (`loki.process`: CRI parsing, labelling), and pushes to
+   processes them (`loki.process`: CRI parsing, labelling, PII masking via
+   `stage.replace`), runs them through `loki.secretfilter`, and pushes to
    Loki (`loki.write`). This is configured by the `podLogsViaLoki` feature of
    the `k8s-monitoring` chart in `helm/pii-shield-service/values.yaml`.
 3. Loki indexes the streams with labels such as `service_name`, `namespace`,
@@ -192,59 +197,64 @@ Useful LogQL queries in Grafana Explore:
 
 ```logql
 {service_name="pii-shield-service"}                          # everything
-{service_name="pii-shield-service", container="pii-shield"}  # sanitized logs only (sidecar mode)
 {service_name="pii-shield-service"} != "/actuator/health"    # exclude probe access logs
+{service_name="pii-shield-service"} |= "[HIDDEN:CARD:"       # lines where a card number was masked
+{namespace="default"} |= "[HIDDEN:CARD:<hash>]"              # trace one masked value across services
 ```
 
 Note that Alloy tails new files from the end, so log lines written before the
 collector discovers a pod (for example, very early startup lines on a fresh
 install) may not be ingested.
 
-## PII Shield sidecar
+## Centralized collector sanitization
 
-[PII Shield](https://pii-shield.com/) ([GitHub](https://github.com/pii-shield/pii-shield))
-is an open source log sanitization sidecar. It is not a network log
-forwarder: it tails a log file, redacts secrets and PII from each line
-(replacing them with salted `[HIDDEN:xxxxx]` hashes), and prints the
-sanitized lines to its own stdout, where the normal collector (Alloy) picks
-them up.
+This project implements the "Alternative: Centralized Collector Sanitization"
+pattern from the [PII Shield Loki guide](https://pii-shield.com/guide-loki):
+rather than running a [PII Shield](https://pii-shield.com/) sanitization
+sidecar in every application pod, the sanitizer runs once, inside the
+centralized log collector (Grafana Alloy), before the data reaches Loki. The
+guide's example uses a Vector collector with a WASM transform; the equivalent
+here uses the building blocks Alloy provides natively:
 
-When `piiShield.enabled=true`:
+- **Domain PII masking** (`podLogsViaLoki.extraLogProcessingStages` in
+  `helm/pii-shield-service/values.yaml`): `stage.replace` blocks in the
+  collector's `loki.process` pipeline match the domain values this service
+  logs — card numbers (`\b\d{13,19}\b`), sort codes (`\b\d{2}-\d{2}-\d{2}\b`),
+  and account numbers (`\b\d{8}\b`) — and replace each with a deterministic
+  salted SHA3-256 hash, e.g. `[HIDDEN:CARD:<hash>]`. Because the hash is
+  stable for a given value and salt, LogQL can still trace one (anonymous)
+  entity across services with `|= "[HIDDEN:CARD:<hash>]"`, which plain
+  `[REDACTED]`-style scrubbing cannot do.
+- **Generic secret redaction** (`podLogsViaLoki.secretFilter`): Alloy's
+  `loki.secretfilter` component runs every line through gitleaks rules and
+  redacts detected secrets/API keys as `[HIDDEN:<rule>:<hash>]`. This
+  component is experimental, so the `alloy-logs` collector is deployed with
+  `alloy.stabilityLevel: experimental`.
 
-- An `emptyDir` volume is shared between the app and the sidecar.
-- The app is started with the `pii-shield` Spring profile and
-  `LOGGING_FILE_NAME=/var/log/app/output.log`. The `logback-spring.xml` in
-  the service routes application logs only to that file in this mode, so raw
-  (unsanitized) application logs never reach stdout or the collector. Tomcat
-  access logs still go to the app container's stdout.
-- An init container pre-creates the watch file so the sidecar has something
-  to tail immediately.
-- The `thelisdeep/pii-shield` sidecar tails the file and emits sanitized
-  lines on its stdout. In Loki they appear under
-  `{service_name="pii-shield-service", container="pii-shield"}`.
-
-Detection combines Shannon entropy analysis (for unknown secrets) with
-context-aware key matching and custom regular expressions. Entropy analysis
-alone misses low-entropy values such as card numbers, so the chart configures
-`PII_CUSTOM_REGEX_LIST` with patterns for the domain values this service
-logs (card numbers, account numbers, sort codes). Example sanitized output:
+Example sanitized output in Loki:
 
 ```
-... : Following payload PII[id=A8469FB6-..., cardNumber=[HIDDEN:CARD:3daffd],
-      accountNumber=[HIDDEN:ACCOUNT:d98dd3], sortCode=[HIDDEN:SORTCODE:71707d], ...]
+... : Following payload PII[id=A8469FB6-..., cardNumber=[HIDDEN:CARD:3daffd...],
+      accountNumber=[HIDDEN:ACCOUNT:d98dd3...], sortCode=[HIDDEN:SORTCODE:71707d...], ...]
 ```
 
-Sidecar settings in `helm/pii-shield-service/values.yaml` under `piiShield`:
+Trade-offs versus the sidecar approach (also called out in the guide):
 
-| Key               | Default                        | Description                                              |
-|-------------------|--------------------------------|----------------------------------------------------------|
-| `enabled`         | `false`                        | Deploy the sidecar and switch the app to file logging     |
-| `image`           | `thelisdeep/pii-shield:latest` | Sidecar image                                             |
-| `watchFile`       | `/var/log/app/output.log`      | Shared file the app writes and the sidecar tails          |
-| `failPolicy`      | `open`                         | `open` passes lines through on processing failure; `closed` drops them |
-| `salt`            | `""`                           | Fixed salt so redaction hashes are stable across restarts |
-| `customRegexList` | card/sort code/account patterns| JSON array of `{pattern, name}` regexes always redacted   |
-| `resources`       | 50m/30Mi requests              | Sidecar container resources                               |
+- Raw, unsanitized logs still leave the application pod — the kubelet writes
+  them to the node filesystem (`/var/log/pods/...`) and only the collector
+  masks them. With the sidecar, raw logs never left the pod. Keep this
+  architecture behind the same security review as any central logging
+  pipeline.
+- The masking stages apply to **all** pod logs on the node, not just this
+  service, so any 8-digit number in any container's output is masked. Scope
+  with a `stage.match` selector if that is too broad.
+- The salt is embedded in the collector's rendered Alloy configuration (a
+  ConfigMap). Change `pii-shield-poc-salt` in `values.yaml` for anything
+  beyond a local POC; anyone who knows the salt can brute-force low-entropy
+  values such as card numbers.
+- In exchange: no per-pod sidecar container, no shared log volume or init
+  container, no app logging changes (plain stdout), and one place to manage
+  sanitization for every workload on the cluster.
 
 ## Grafana
 
@@ -266,8 +276,8 @@ few seconds ensure the service always appears.
   unless tracing is added), Tomcat access log to `/dev/stdout`, actuator
   exposure.
 - `pii-shield-service/src/main/resources/logback-spring.xml`: console
-  appender by default; file-only appender when the `pii-shield` profile is
-  active.
+  appender only; all application logs go to stdout and are sanitized by the
+  collector.
 - `helm/pii-shield-service/values.yaml`: all deployment configuration,
   including the monitoring subcharts (`k8s-monitoring`, `prometheus`,
   `grafana`, `loki`). The destination and datasource URLs assume the release
@@ -282,7 +292,7 @@ few seconds ensure the service always appears.
 |---------------------|--------------------------------------------------------------------|
 | `build-image.sh`    | Build the `pii-shield-service:latest` Docker image                 |
 | `load-image.sh`     | Copy the image from the host Docker daemon into minikube           |
-| `deploy-service.sh` | Deploy/upgrade the Helm release; `--pii-shield` enables the sidecar |
+| `deploy-service.sh` | Deploy/upgrade the Helm release                                    |
 | `delete-service.sh` | Uninstall the Helm release                                         |
 | `run.sh`            | Run the service container locally on port 9001                     |
 | `create-pii.sh`     | POST a valid random PII record; `--host`/`--port` to target        |
@@ -300,5 +310,8 @@ few seconds ensure the service always appears.
   `./load-image.sh`, then `kubectl rollout restart
   deployment/pii-shield-service` (the tag is `latest` with `IfNotPresent`,
   so the image must be reloaded into minikube).
-- Inspect the sanitizer output directly:
-  `kubectl logs deploy/pii-shield-service -c pii-shield`.
+- PII not being masked: the sanitization happens in the collector, so check
+  the rendered pipeline (`kubectl get configmap -o yaml | grep -A5
+  stage.replace`) and the collector logs (`kubectl logs -l
+  app.kubernetes.io/name=alloy-logs`); remember Loki keeps whatever was
+  ingested before a config change, so query a fresh time range.
