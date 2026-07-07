@@ -1,34 +1,12 @@
 #!/bin/bash
 set -euo pipefail
 
-HELM_ARGS=()
-
-usage() {
-    echo "Usage: $0 [--pii-shield]"
-    echo ""
-    echo "  --pii-shield   Enable the PII Shield log-sanitization sidecar"
-    echo "                 (overrides piiShield.enabled in values.yaml)"
-    exit 1
-}
-
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --pii-shield)
-            HELM_ARGS+=(--set piiShield.enabled=true)
-            shift
-            ;;
-        --help|-h)
-            usage
-            ;;
-        *)
-            echo "Unknown argument: $1"
-            usage
-            ;;
-    esac
-done
+# PII sanitization happens centrally in the Grafana Alloy log collector
+# (see k8s-monitoring.podLogsViaLoki in helm/pii-shield-service/values.yaml),
+# so there is no sidecar to enable and no flags to pass.
 
 helm dependency build ./helm/pii-shield-service
-helm upgrade --install pii-shield-service ./helm/pii-shield-service ${HELM_ARGS[@]+"${HELM_ARGS[@]}"}
+helm upgrade --install pii-shield-service ./helm/pii-shield-service
 sleep 2
 echo "PII shield service url"
 minikube service pii-shield-service --url

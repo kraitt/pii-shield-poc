@@ -43,6 +43,8 @@ fi
 PAYLOAD=$(cat <<EOF
 {
   "id": "${PII_ID}",
+  "firstName": "John",
+  "lastName": "Doe",
   "cardNumber": "4111111111111111",
   "accountNumber": "12345678",
   "sortCode": "12-34-56",

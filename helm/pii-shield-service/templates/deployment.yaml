@@ -18,34 +18,10 @@ spec:
         prometheus.io/path: /actuator/prometheus
         prometheus.io/port: {{ .Values.containerPort | quote }}
     spec:
-      {{- if .Values.piiShield.enabled }}
-      volumes:
-        - name: app-logs
-          emptyDir: {}
-      initContainers:
-        # Pre-create the watch file so the pii-shield sidecar has something
-        # to tail before the app writes its first log line.
-        - name: init-log-file
-          image: busybox:1.36
-          command: ["sh", "-c", "touch {{ .Values.piiShield.watchFile }}"]
-          volumeMounts:
-            - name: app-logs
-              mountPath: {{ dir .Values.piiShield.watchFile }}
-      {{- end }}
       containers:
         - name: {{ .Chart.Name }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          {{- if .Values.piiShield.enabled }}
-          env:
-            - name: SPRING_PROFILES_ACTIVE
-              value: pii-shield
-            - name: LOGGING_FILE_NAME
-              value: {{ .Values.piiShield.watchFile | quote }}
-          volumeMounts:
-            - name: app-logs
-              mountPath: {{ dir .Values.piiShield.watchFile }}
-          {{- end }}
           lifecycle:
             preStop:
               exec:
@@ -64,29 +40,3 @@ spec:
               port: {{ .Values.containerPort }}
             initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
             periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
-        {{- if .Values.piiShield.enabled }}
-        # PII Shield sidecar: tails the app's log file from the shared volume,
-        # redacts PII/secrets, and writes sanitized lines to its own stdout,
-        # which Grafana Alloy collects and forwards to Loki.
-        - name: pii-shield
-          image: "{{ .Values.piiShield.image.repository }}:{{ .Values.piiShield.image.tag }}"
-          imagePullPolicy: {{ .Values.piiShield.image.pullPolicy }}
-          command: ["/pii-shield"]
-          args: ["--watch-file", {{ .Values.piiShield.watchFile | quote }}]
-          env:
-            - name: PII_FAIL_POLICY
-              value: {{ .Values.piiShield.failPolicy | quote }}
-            {{- if .Values.piiShield.salt }}
-            - name: PII_SALT
-              value: {{ .Values.piiShield.salt | quote }}
-            {{- end }}
-            {{- if .Values.piiShield.customRegexList }}
-            - name: PII_CUSTOM_REGEX_LIST
-              value: {{ .Values.piiShield.customRegexList | quote }}
-            {{- end }}
-          volumeMounts:
-            - name: app-logs
-              mountPath: {{ dir .Values.piiShield.watchFile }}
-          resources:
-            {{- toYaml .Values.piiShield.resources | nindent 12 }}
-        {{- end }}
